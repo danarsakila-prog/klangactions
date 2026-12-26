@@ -11,7 +11,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.inputmethod.EditorInfo;
 import android.widget.*;
 import org.json.JSONObject;
 import java.io.*;
@@ -22,9 +27,14 @@ import java.util.*;
 import java.util.zip.*;
 
 public class MainActivity extends Activity {
-    private TextView out;
-    private EditText in;
-    private ScrollView scroll;
+    private EditText term;
+    private int inputStart;          // text before this is read-only
+    private boolean editing;         // true while the app changes the text
+    private boolean busy;            // true while compiling
+    private boolean ctrl;
+    private Button ctrlKey;
+    private final List<String> history = new ArrayList<>();
+    private int historyPos;
     private File dir;
     private SharedPreferences prefs;
     private StringBuilder cpp; // not null = cpp-sim mode
@@ -39,53 +49,177 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.rgb(30, 31, 34));
+        root.setBackgroundColor(Color.BLACK);
         root.setFitsSystemWindows(true);
-        root.setPadding(20, 20, 20, 20);
 
-        out = new TextView(this);
-        out.setTypeface(font);
-        out.setTextColor(Color.rgb(188, 190, 196));
-        out.setTextIsSelectable(true);
-        scroll = new ScrollView(this);
-        scroll.addView(out);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        term = new EditText(this);
+        term.setTypeface(font);
+        term.setTextSize(14);
+        term.setTextColor(Color.WHITE);
+        term.setBackground(null);
+        term.setGravity(Gravity.TOP | Gravity.START);
+        term.setPadding(8, 8, 8, 8);
+        term.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        term.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        term.setSingleLine(false);
+        term.setHorizontallyScrolling(false);
+        term.setFilters(new InputFilter[]{(src, start, end, dest, dstart, dend) ->
+                !editing && (busy || dstart < inputStart) ? dest.subSequence(dstart, dend) : null});
+        term.addTextChangedListener(new TextWatcher() {
+            private int at, added;
+            public void beforeTextChanged(CharSequence t, int st, int count, int after) { }
+            public void onTextChanged(CharSequence t, int st, int before, int count) { at = st; added = count; }
+            public void afterTextChanged(Editable e) {
+                if (editing || at < inputStart) return;
+                if (ctrl && added > 0) { control(e.charAt(at + added - 1)); return; }
+                String typed = e.subSequence(inputStart, e.length()).toString();
+                if (typed.indexOf('\n') < 0) return;
+                boolean enter = added == 1 && e.charAt(at) == '\n';
+                submit(enter ? typed.replace("\n", "") : typed);
+            }
+        });
+        root.addView(term, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        LinearLayout row = new LinearLayout(this);
-        in = new EditText(this);
-        in.setTypeface(font);
-        in.setTextColor(Color.WHITE);
-        in.setHintTextColor(Color.GRAY);
-        in.setHint("$ ketik huh?");
-        in.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        in.setMaxLines(5);
-        row.addView(in, new LinearLayout.LayoutParams(0, -2, 1));
-        Button send = new Button(this);
-        send.setText(">");
-        send.setTypeface(font);
-        send.setOnClickListener(v -> submit());
-        row.addView(send, new LinearLayout.LayoutParams(-2, -2));
-        root.addView(row);
+        addKeys(root, font, "ESC", "/", "-", "HOME", "\u2191", "END", "PGUP");
+        addKeys(root, font, "TAB", "CTRL", "~", "\u2190", "\u2193", "\u2192", "PGDN");
         setContentView(root);
-        print("Klang Actions 1.0\nKetik huh? untuk daftar command.");
+        term.requestFocus();
+        print("Klang Actions\nKetik huh? untuk daftar command.\n");
+        prompt();
+    }
+
+    private void addKeys(LinearLayout root, Typeface font, String... names) {
+        LinearLayout row = new LinearLayout(this);
+        for (String name : names) {
+            Button k = new Button(this, null, android.R.attr.borderlessButtonStyle);
+            k.setText(name);
+            k.setTypeface(font);
+            k.setTextSize(12);
+            k.setTextColor(Color.WHITE);
+            k.setAllCaps(false);
+            k.setPadding(0, 0, 0, 0);
+            k.setMinWidth(0);
+            k.setMinimumWidth(0);
+            k.setOnClickListener(v -> key(name));
+            if (name.equals("CTRL")) ctrlKey = k;
+            row.addView(k, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        root.addView(row);
+    }
+
+    private void key(String name) {
+        int cur = Math.max(term.getSelectionStart(), inputStart);
+        int len = term.length();
+        switch (name) {
+            case "ESC": setInput(""); break;
+            case "HOME": term.setSelection(inputStart); break;
+            case "END": term.setSelection(len); break;
+            case "\u2190": term.setSelection(Math.max(cur - 1, inputStart)); break;
+            case "\u2192": term.setSelection(Math.min(cur + 1, len)); break;
+            case "\u2191":
+                if (historyPos > 0) setInput(history.get(--historyPos));
+                break;
+            case "\u2193":
+                if (historyPos < history.size()) historyPos++;
+                setInput(historyPos < history.size() ? history.get(historyPos) : "");
+                break;
+            case "PGUP": page(-1); break;
+            case "PGDN": page(1); break;
+            case "TAB": complete(); break;
+            case "CTRL": setCtrl(!ctrl); break;
+            default: term.getText().insert(cur, name);
+        }
+    }
+
+    private void page(int direction) {
+        if (term.getLayout() == null) return;
+        int max = Math.max(0, term.getLayout().getHeight() - term.getHeight()
+                + term.getPaddingTop() + term.getPaddingBottom());
+        int y = term.getScrollY() + direction * term.getHeight();
+        term.scrollTo(0, Math.max(0, Math.min(y, max)));
+    }
+
+    private void setCtrl(boolean on) {
+        ctrl = on;
+        ctrlKey.setTextColor(on ? Color.GREEN : Color.WHITE);
+    }
+
+    // CTRL+C cancels the line or cpp-sim, CTRL+L clears the screen
+    private void control(char c) {
+        setCtrl(false);
+        editing = true;
+        Editable e = term.getText();
+        int cur = term.getSelectionStart();
+        if (cur > inputStart) e.delete(cur - 1, cur);
+        editing = false;
+        if (busy) return;
+        if (c == 'c' || c == 'C') { cpp = null; print("^C"); prompt(); }
+        else if (c == 'l' || c == 'L') {
+            editing = true;
+            term.setText("");
+            editing = false;
+            inputStart = 0;
+            prompt();
+        }
+    }
+
+    // TAB completes the last word with a file name, or a command for the first word
+    private void complete() {
+        if (busy) return;
+        String typed = term.getText().subSequence(inputStart, term.length()).toString();
+        int space = typed.lastIndexOf(' ');
+        String word = typed.substring(space + 1);
+        List<String> names = new ArrayList<>();
+        if (space < 0) names.addAll(Arrays.asList("klang-act", "klang-pkg", "cpp-sim", "cd", "ls", "huh?", "-end"));
+        else {
+            String[] files = dir.list();
+            if (files != null) names.addAll(Arrays.asList(files));
+        }
+        List<String> found = new ArrayList<>();
+        for (String n : names) if (n.startsWith(word)) found.add(n);
+        if (found.size() == 1) setInput(typed.substring(0, space + 1) + found.get(0) + " ");
+    }
+
+    private void setInput(String text) {
+        if (busy) return;
+        term.getText().replace(inputStart, term.length(), text);
+        term.setSelection(term.length());
     }
 
     private void print(String s) {
-        out.append(s + "\n");
-        scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+        editing = true;
+        term.append(s + "\n");
+        editing = false;
+        inputStart = term.length();
+        term.setSelection(inputStart);
     }
 
-    private void submit() {
-        String text = in.getText().toString();
-        in.setText("");
+    private void prompt() {
+        String home = getFilesDir().getPath();
+        String path = dir.getPath().equals(home) ? "~" : dir.getPath();
+        editing = true;
+        term.append(cpp != null ? "> " : path + " $ ");
+        editing = false;
+        inputStart = term.length();
+        term.setSelection(inputStart);
+    }
+
+    private void submit(String text) {
+        editing = true;
+        term.getText().replace(inputStart, term.length(), text.replaceAll("\n+$", ""));
+        editing = false;
+        print("");
         for (String line : text.split("\n")) {
             if (cpp != null) cppLine(line);
             else if (!line.trim().isEmpty()) {
-                print("$ " + line.trim());
+                history.add(line.trim());
                 try { run(line.trim()); } catch (Exception e) { print("error: " + e.getMessage()); }
             }
         }
+        historyPos = history.size();
+        if (!busy) prompt();
     }
 
     // Splits by space, "quotes" keep names with spaces together
@@ -188,7 +322,6 @@ public class MainActivity extends Activity {
     }
 
     private void cppLine(String line) {
-        print("> " + line);
         if (line.trim().equals(":exit")) { cpp = null; print("keluar dari cpp-sim"); }
         else if (line.trim().equals(":run")) { compile(cpp.toString()); cpp.setLength(0); }
         else cpp.append(line).append('\n');
@@ -208,6 +341,7 @@ public class MainActivity extends Activity {
         final String code = source.contains("main(") ? source
                 : "#include <bits/stdc++.h>\nusing namespace std;\nint main(){\n" + source + "\n}\n";
         print("compiling...");
+        busy = true;
         new Thread(() -> {
             String result;
             try {
@@ -227,7 +361,7 @@ public class MainActivity extends Activity {
                 result = "cpp-sim gagal: " + e.getMessage();
             }
             final String text = result;
-            runOnUiThread(() -> print(text));
+            runOnUiThread(() -> { busy = false; print(text); prompt(); });
         }).start();
     }
 }
